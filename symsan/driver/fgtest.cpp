@@ -1080,10 +1080,46 @@ static std::string taint_option_value(const char *name) {
   return {};
 }
 
+// Copy all of stdin into an anonymous, seekable file. The solver needs the size
+// and content of the original input up front, which a pipe cannot provide.
+static int spool_stdin() {
+  int fd = memfd_create("symfit-stdin", MFD_CLOEXEC);
+  if (fd == -1) {
+    fprintf(stderr, "Failed to create stdin copy: %s\n", strerror(errno));
+    exit(1);
+  }
+  char buf[65536];
+  while (true) {
+    ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fprintf(stderr, "Failed to read stdin: %s\n", strerror(errno));
+      exit(1);
+    }
+    for (ssize_t done = 0; done < n;) {
+      ssize_t w = write(fd, buf + done, n - done);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        fprintf(stderr, "Failed to copy stdin: %s\n", strerror(errno));
+        exit(1);
+      }
+      done += w;
+    }
+  }
+  if (lseek(fd, 0, SEEK_SET) == -1) {
+    fprintf(stderr, "Failed to rewind stdin copy: %s\n", strerror(errno));
+    exit(1);
+  }
+  return fd;
+}
+
 int main(int argc, char* const argv[]) {
 
   if (argc < 3) {
-    fprintf(stderr, "Usage: %s target | Please be sure to define SYMCC_INPUT_FILE\n", argv[0]);
+    fprintf(stderr, "Usage: %s symfit target [args...]\n"
+                    "The input is the file named by SYMCC_INPUT_FILE, or stdin if it is unset.\n",
+            argv[0]);
     exit(1);
   }
 
@@ -1102,11 +1138,27 @@ int main(int argc, char* const argv[]) {
 
   const char* pc_config = getenv("SYMSAN_PC_CONFIG");
 
+  // Like SymCC and SymQEMU, treat stdin as the symbolic input when no input file
+  // is named. symcc_fuzzing_helper relies on this for targets without "@@".
+  int stdin_fd = -1;
   if (input == NULL) {
-      fprintf(stderr, "ERROR: Cannot read SYMCC_INPUT_FILE environment variable! Exiting...\n");
-      exit(1);
-  }
-  if (strcmp(input, "stdin") != 0) {
+      if (isatty(STDIN_FILENO)) {
+        fprintf(stderr, "ERROR: SYMCC_INPUT_FILE is not set and stdin is a terminal! Exiting...\n");
+        exit(1);
+      }
+      input = "stdin";
+      stdin_fd = spool_stdin();
+      struct stat st;
+      fstat(stdin_fd, &st);
+      input_size = st.st_size;
+      if (input_size > 0) {
+        input_buf = (char *)mmap(NULL, input_size, PROT_READ, MAP_PRIVATE, stdin_fd, 0);
+        if (input_buf == (void *)-1) {
+          fprintf(stderr, "Failed to map stdin copy: %s\n", strerror(errno));
+          exit(1);
+        }
+      }
+  } else if (strcmp(input, "stdin") != 0) {
       // load input file
       struct stat st;
       int fd = open(input, O_RDONLY);
