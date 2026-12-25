@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,7 @@
 
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1236,6 +1239,7 @@ int main(int argc, char* const argv[]) {
   snprintf(options, length + 1, "%s:taint_file=%s:output_dir=%s:shm_id=%d:pipe_fd=%d",
            base_options, input, __output_dir, shmid, pipefds[1]);
 
+  const pid_t parent_pid = getpid();
   int pid = fork();
   if (pid < 0) {
     fprintf(stderr, "Failed to fork: %s\n", strerror(errno));
@@ -1243,7 +1247,19 @@ int main(int argc, char* const argv[]) {
   }
 
   if (pid == 0) {
+    // Don't outlive fgtest. SymFit queues SIGTERM for the guest, so it does not
+    // die while it is busy solving; an orphan would keep inherited pipes open and
+    // block a caller such as symcc_fuzzing_helper that timed out fgtest.
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1) {
+      perror("prctl(PR_SET_PDEATHSIG)");
+      _exit(127);
+    }
+    if (getppid() != parent_pid) _exit(127); // parent died before prctl
     close(pipefds[0]); // close the read fd
+    if (stdin_fd != -1 && dup2(stdin_fd, STDIN_FILENO) == -1) {
+      perror("dup2");
+      _exit(127);
+    }
     setenv("TAINT_OPTIONS", options, 1);
     char* args[argc];
     // This new fixed argument size invocation was causing problems with... pretty much anything that used more than a single argument
